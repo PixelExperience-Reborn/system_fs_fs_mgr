@@ -64,6 +64,7 @@ using android::dm::DmTable;
 using android::dm::DmTargetLinear;
 using android::dm::DmTargetUser;
 using android::dm::kSectorSize;
+using android::dm::SnapshotStorageMode;
 using android::fs_mgr::CreateDmTable;
 using android::fs_mgr::CreateLogicalPartition;
 using android::fs_mgr::CreateLogicalPartitionParams;
@@ -142,10 +143,14 @@ static std::string GetCowName(const std::string& snapshot_name) {
 }
 
 SnapshotManager::SnapshotDriver SnapshotManager::GetSnapshotDriver(LockedFile* lock) {
-    if (UpdateUsesUblk(lock)) {
-        return SnapshotManager::SnapshotDriver::UBLK;
+    if (UpdateUsesUserSnapshots(lock)) {
+        if (UpdateUsesUblk(lock)) {
+            return SnapshotManager::SnapshotDriver::UBLK;
+        } else {
+            return SnapshotManager::SnapshotDriver::DM_USER;
+        }
     } else {
-        return SnapshotManager::SnapshotDriver::DM_USER;
+        return SnapshotManager::SnapshotDriver::DM_SNAPSHOT;
     }
 }
 
@@ -159,6 +164,10 @@ static std::string GetSnapshotCowName(const std::string& snapshot_name,
         case SnapshotManager::SnapshotDriver::DM_USER:
         case SnapshotManager::SnapshotDriver::UBLK: {
             return snapshot_name;
+        }
+
+        case SnapshotManager::SnapshotDriver::DM_SNAPSHOT: {
+            return snapshot_name + "-user-cow";
         }
 
         default: {
@@ -953,6 +962,101 @@ bool SnapshotManager::MapUserspaceCow(LockedFile* lock, const std::string& name,
                                  base_sectors, timeout_ms, path);
 }
 
+bool SnapshotManager::MapSnapshot(LockedFile* lock, const std::string& name,
+                                  const std::string& base_device, const std::string& cow_device,
+                                  const std::chrono::milliseconds& timeout_ms,
+                                  std::string* dev_path) {
+    CHECK(lock);
+
+    SnapshotStatus status;
+    if (!ReadSnapshotStatus(lock, name, &status)) {
+        return false;
+    }
+    if (status.state() == SnapshotState::NONE || status.state() == SnapshotState::MERGE_COMPLETED) {
+        LOG(ERROR) << "Should not create a snapshot device for " << name
+                   << " after merging has completed.";
+        return false;
+    }
+
+    // Validate the block device size, as well as the requested snapshot size.
+    // Note that during first-stage init, we don't have the device paths.
+    if (android::base::StartsWith(base_device, "/")) {
+        unique_fd fd(open(base_device.c_str(), O_RDONLY | O_CLOEXEC));
+        if (fd < 0) {
+            PLOG(ERROR) << "open failed: " << base_device;
+            return false;
+        }
+        auto dev_size = get_block_device_size(fd);
+        if (!dev_size) {
+            PLOG(ERROR) << "Could not determine block device size: " << base_device;
+            return false;
+        }
+        if (status.device_size() != dev_size) {
+            LOG(ERROR) << "Block device size for " << base_device << " does not match"
+                       << "(expected " << status.device_size() << ", got " << dev_size << ")";
+            return false;
+        }
+    }
+    if (status.device_size() % kSectorSize != 0) {
+        LOG(ERROR) << "invalid blockdev size for " << base_device << ": " << status.device_size();
+        return false;
+    }
+    if (status.snapshot_size() % kSectorSize != 0 ||
+        status.snapshot_size() > status.device_size()) {
+        LOG(ERROR) << "Invalid snapshot size for " << base_device << ": " << status.snapshot_size();
+        return false;
+    }
+    if (status.device_size() != status.snapshot_size()) {
+        LOG(ERROR) << "Device size and snapshot size must be the same (device size = "
+                   << status.device_size() << ", snapshot size = " << status.snapshot_size();
+        return false;
+    }
+
+    uint64_t snapshot_sectors = status.snapshot_size() / kSectorSize;
+
+    // Note that merging is a global state. We do track whether individual devices
+    // have completed merging, but the start of the merge process is considered
+    // atomic.
+    SnapshotStorageMode mode;
+    SnapshotUpdateStatus update_status = ReadSnapshotUpdateStatus(lock);
+    switch (update_status.state()) {
+        case UpdateState::MergeCompleted:
+        case UpdateState::MergeNeedsReboot:
+            LOG(ERROR) << "Should not create a snapshot device for " << name
+                       << " after global merging has completed.";
+            return false;
+        case UpdateState::Merging:
+        case UpdateState::MergeFailed:
+            // Note: MergeFailed indicates that a merge is in progress, but
+            // is possibly stalled. We still have to honor the merge.
+            if (DecideMergePhase(status) == update_status.merge_phase()) {
+                mode = SnapshotStorageMode::Merge;
+            } else {
+                mode = SnapshotStorageMode::Persistent;
+            }
+            break;
+        default:
+            mode = SnapshotStorageMode::Persistent;
+            break;
+    }
+
+    if (mode == SnapshotStorageMode::Persistent && status.state() == SnapshotState::MERGING) {
+        LOG(ERROR) << "Snapshot: " << name
+                   << " has snapshot status Merging but mode set to Persistent."
+                   << " Changing mode to Snapshot-Merge.";
+        mode = SnapshotStorageMode::Merge;
+    }
+
+    DmTable table;
+    table.Emplace<DmTargetSnapshot>(0, snapshot_sectors, base_device, cow_device, mode,
+                                    kSnapshotChunkSize);
+    if (!dm_.CreateDevice(name, table, dev_path, timeout_ms)) {
+        LOG(ERROR) << "Could not create snapshot device: " << name;
+        return false;
+    }
+    return true;
+}
+
 std::optional<std::string> SnapshotManager::MapCowImage(
         const std::string& name, const std::chrono::milliseconds& timeout_ms) {
     if (!EnsureImageManager()) return std::nullopt;
@@ -1005,6 +1109,13 @@ bool SnapshotManager::MapSourceDevice(LockedFile* lock, const std::string& name,
 
 bool SnapshotManager::UnmapSnapshot(LockedFile* lock, const std::string& name) {
     CHECK(lock);
+    if (!UpdateUsesUserSnapshots(lock)) {
+        if (!DeleteDeviceIfExists(name)) {
+            LOG(ERROR) << "Could not delete snapshot device: " << name;
+            return false;
+        }
+        return true;
+    }
     auto snapshot_driver = GetSnapshotDriver(lock);
     auto dm_user_name = GetSnapshotCowName(name, snapshot_driver);
     auto state = dm_.GetState(dm_user_name);
@@ -1117,8 +1228,10 @@ bool SnapshotManager::DeleteSnapshot(LockedFile* lock, const std::string& name) 
     CHECK(lock->lock_mode() == LOCK_EX);
     if (!EnsureImageManager()) return false;
 
-    // Discard is best effort, so we do not check for errors
-    DiscardCowDevice(GetCowName(name));
+    if (UpdateUsesUserSnapshots(lock)) {
+        // Discard is best effort, so we do not check for errors
+        DiscardCowDevice(GetCowName(name));
+    }
 
     if (!UnmapCowDevices(lock, name)) {
         return false;
@@ -1222,7 +1335,18 @@ bool SnapshotManager::InitiateMerge() {
 
     std::vector<std::string> first_merge_group;
 
+    DmTargetSnapshot::Status initial_target_values = {};
     for (const auto& snapshot : snapshots) {
+        if (!UpdateUsesUserSnapshots(lock.get())) {
+            DmTargetSnapshot::Status current_status;
+            if (!QuerySnapshotStatus(snapshot, nullptr, &current_status)) {
+                return false;
+            }
+            initial_target_values.sectors_allocated += current_status.sectors_allocated;
+            initial_target_values.total_sectors += current_status.total_sectors;
+            initial_target_values.metadata_sectors += current_status.metadata_sectors;
+        }
+
         SnapshotStatus snapshot_status;
         if (!ReadSnapshotStatus(lock.get(), snapshot, &snapshot_status)) {
             return false;
@@ -1237,6 +1361,12 @@ bool SnapshotManager::InitiateMerge() {
     SnapshotUpdateStatus initial_status = ReadSnapshotUpdateStatus(lock.get());
     initial_status.set_state(UpdateState::Merging);
     initial_status.set_using_snapuserd(using_snapuserd);
+
+    if (!UpdateUsesUserSnapshots(lock.get())) {
+        initial_status.set_sectors_allocated(initial_target_values.sectors_allocated);
+        initial_status.set_total_sectors(initial_target_values.total_sectors);
+        initial_status.set_metadata_sectors(initial_target_values.metadata_sectors);
+    }
 
     // If any partitions shrunk, we need to merge them before we merge any other
     // partitions (see b/177935716). Otherwise, a merge from another partition
@@ -1310,17 +1440,34 @@ MergeFailureCode SnapshotManager::SwitchSnapshotToMerge(LockedFile* lock, const 
         LOG(WARNING) << "Snapshot " << name
                      << " has unexpected state: " << SnapshotState_Name(status.state());
     }
-    if (!EnsureSnapuserdConnected()) {
-        LOG(ERROR) << "Failed to connect to snapuserd daemon to initiate merge";
-        return MergeFailureCode::InitiateMerge;
-    }
-    // This is the point where we inform the daemon to initiate/resume
-    // the merge
-    if (!InitiateOneMerge(name)) {
-        return MergeFailureCode::InitiateMerge;
+    if (UpdateUsesUserSnapshots(lock)) {
+        if (!EnsureSnapuserdConnected()) {
+            LOG(ERROR) << "Failed to connect to snapuserd daemon to initiate merge";
+            return MergeFailureCode::InitiateMerge;
+        }
+        // This is the point where we inform the daemon to initiate/resume
+        // the merge
+        if (!InitiateOneMerge(name)) {
+            return MergeFailureCode::InitiateMerge;
+        }
+    } else {
+        // After this, we return true because we technically did switch to a merge
+        // target. Everything else we do here is just informational.
+        if (auto code = RewriteSnapshotDeviceTable(name); code != MergeFailureCode::Ok) {
+            return code;
+        }
     }
 
     status.set_state(SnapshotState::MERGING);
+
+    if (!UpdateUsesUserSnapshots(lock)) {
+        DmTargetSnapshot::Status dm_status = {};
+        if (!QuerySnapshotStatus(name, nullptr, &dm_status)) {
+            LOG(ERROR) << "Could not query merge status for snapshot: " << name;
+        }
+        status.set_sectors_allocated(dm_status.sectors_allocated);
+        status.set_metadata_sectors(dm_status.metadata_sectors);
+    }
 
     if (!WriteSnapshotStatus(lock, status)) {
         LOG(ERROR) << "Could not update status file for snapshot: " << name;
@@ -1341,6 +1488,34 @@ bool SnapshotManager::InitiateOneMerge(const std::string& name) {
         return true;
     }
     return snapuserd_client_->InitiateMerge(name);
+}
+
+MergeFailureCode SnapshotManager::RewriteSnapshotDeviceTable(const std::string& name) {
+    std::vector<DeviceMapper::TargetInfo> old_targets;
+    if (!dm_.GetTableInfo(name, &old_targets)) {
+        LOG(ERROR) << "Could not read snapshot device table: " << name;
+        return MergeFailureCode::GetTableInfo;
+    }
+    if (old_targets.size() != 1 || DeviceMapper::GetTargetType(old_targets[0].spec) != "snapshot") {
+        LOG(ERROR) << "Unexpected device-mapper table for snapshot: " << name;
+        return MergeFailureCode::UnknownTable;
+    }
+
+    std::string base_device, cow_device;
+    if (!DmTargetSnapshot::GetDevicesFromParams(old_targets[0].data, &base_device, &cow_device)) {
+        LOG(ERROR) << "Could not derive underlying devices for snapshot: " << name;
+        return MergeFailureCode::GetTableParams;
+    }
+
+    DmTable table;
+    table.Emplace<DmTargetSnapshot>(0, old_targets[0].spec.length, base_device, cow_device,
+                                    SnapshotStorageMode::Merge, kSnapshotChunkSize);
+    if (!dm_.LoadTableAndActivate(name, table)) {
+        LOG(ERROR) << "Could not swap device-mapper tables on snapshot device " << name;
+        return MergeFailureCode::ActivateNewTable;
+    }
+    LOG(INFO) << "Successfully switched snapshot device to a merge target: " << name;
+    return MergeFailureCode::Ok;
 }
 
 bool SnapshotManager::GetSingleTarget(const std::string& dm_name, TableQuery query,
@@ -1394,6 +1569,9 @@ bool SnapshotManager::IsSnapshotDevice(const std::string& dm_name, TargetInfo* t
     } else if (type == "user") {
         // Case 2: dm-user device
         is_recognized_snapshot = true;
+    } else if (type == "snapshot" || type == "snapshot-merge") {
+        // Case 3: dm-snapshot or dm-snapshot-merge device
+        is_recognized_snapshot = true;
     }
 
     if (is_recognized_snapshot) {
@@ -1427,6 +1605,27 @@ auto SnapshotManager::UpdateStateToStr(const enum UpdateState state) {
         default:
             return "Unknown";
     }
+}
+
+bool SnapshotManager::QuerySnapshotStatus(const std::string& dm_name, std::string* target_type,
+                                          DmTargetSnapshot::Status* status) {
+    DeviceMapper::TargetInfo target;
+    if (!IsSnapshotDevice(dm_name, &target)) {
+        LOG(ERROR) << "Device " << dm_name << " is not a snapshot or snapshot-merge device";
+        return false;
+    }
+    if (!DmTargetSnapshot::ParseStatusText(target.data, status)) {
+        LOG(ERROR) << "Could not parse snapshot status text: " << dm_name;
+        return false;
+    }
+    if (target_type) {
+        *target_type = DeviceMapper::GetTargetType(target.spec);
+    }
+    if (!status->error.empty()) {
+        LOG(ERROR) << "Snapshot: " << dm_name << " returned error code: " << status->error;
+        return false;
+    }
+    return true;
 }
 
 // Note that when a merge fails, we will *always* try again to complete the
@@ -1641,7 +1840,7 @@ auto SnapshotManager::CheckTargetMergeState(LockedFile* lock, const std::string&
             return MergeResult(UpdateState::MergeCompleted);
         }
 
-        LOG(ERROR) << "Expected userspace snapshot device: " << name;
+        LOG(ERROR) << "Expected snapshot or snapshot-merge for device: " << name;
         return MergeResult(UpdateState::MergeFailed, MergeFailureCode::UnknownTargetType);
     }
 
@@ -1649,75 +1848,110 @@ auto SnapshotManager::CheckTargetMergeState(LockedFile* lock, const std::string&
     DCHECK((current_metadata = ReadCurrentMetadata()) &&
            GetMetadataPartitionState(*current_metadata, name) == MetadataPartitionState::Updated);
 
-    if (!EnsureSnapuserdConnected()) {
-        return MergeResult(UpdateState::MergeFailed, MergeFailureCode::QuerySnapshotStatus);
-    }
+    if (UpdateUsesUserSnapshots(lock)) {
+        if (!EnsureSnapuserdConnected()) {
+            return MergeResult(UpdateState::MergeFailed, MergeFailureCode::QuerySnapshotStatus);
+        }
 
-    // Query the snapshot status from the daemon
-    const auto merge_status = snapuserd_client_->QuerySnapshotStatus(name);
-    if (merge_status == "snapshot-merge-failed") {
-        return MergeResult(UpdateState::MergeFailed, MergeFailureCode::UnknownTargetType);
-    }
+        // Query the snapshot status from the daemon
+        const auto merge_status = snapuserd_client_->QuerySnapshotStatus(name);
+        if (merge_status == "snapshot-merge-failed") {
+            return MergeResult(UpdateState::MergeFailed, MergeFailureCode::UnknownTargetType);
+        }
 
-    if (merge_status == "snapshot") {
-        // This is the case when device reboots during merge. Once the device boots,
-        // snapuserd daemon will not resume merge immediately in first stage init.
-        // This is slightly different as compared to dm-snapshot-merge; In this
-        // case, metadata file will have "MERGING" state whereas the daemon will be
-        // waiting to resume the merge. Thus, we resume the merge at this point.
-        if (snapshot_status.state() == SnapshotState::MERGING) {
-            if (!InitiateOneMerge(name)) {
-                return MergeResult(UpdateState::MergeFailed, MergeFailureCode::ResumeMerge);
+        if (merge_status == "snapshot") {
+            // This is the case when device reboots during merge. Once the device boots,
+            // snapuserd daemon will not resume merge immediately in first stage init.
+            // This is slightly different as compared to dm-snapshot-merge; In this
+            // case, metadata file will have "MERGING" state whereas the daemon will be
+            // waiting to resume the merge. Thus, we resume the merge at this point.
+            if (snapshot_status.state() == SnapshotState::MERGING) {
+                if (!InitiateOneMerge(name)) {
+                    return MergeResult(UpdateState::MergeFailed, MergeFailureCode::ResumeMerge);
+                }
+                RecordMergeResumed(lock);
+                return MergeResult(UpdateState::Merging);
+            }
+
+            auto intended_phase = DecideMergePhase(snapshot_status);
+            if (intended_phase == MergePhase::SECOND_PHASE &&
+                update_status.merge_phase() == MergePhase::FIRST_PHASE) {
+                // The snapshot is not being merged because it's in the wrong phase.
+                return MergeResult(UpdateState::None);
+            }
+
+            // The inverse of the above condition should never be true. We
+            // should not enter the next phase without completing the first
+            // phase.
+            if (intended_phase != update_status.merge_phase()) {
+                LOG(ERROR) << "Snapshot " << name << " is out of phase";
+                return MergeResult(UpdateState::MergeFailed, MergeFailureCode::IncorrectMergePhase);
+            }
+
+            if (GetDebugFlag("block_merge_switchover")) {
+                LOG(INFO) << "Delayed merge switchover blocked for testing.";
+                return MergeResult(UpdateState::Merging);
+            }
+
+            // Resume the merge at this point. see b/374225913. We were probably
+            // interrupted during a phase change.
+            LOG(INFO) << "SwitchSnapshotToMerge: " << name << " after resuming merge";
+
+            auto code = SwitchSnapshotToMerge(lock, name);
+            if (code != MergeFailureCode::Ok) {
+                LOG(ERROR) << "Failed to switch snapshot: " << name
+                           << " to merge during second phase";
+                return MergeResult(UpdateState::MergeFailed, MergeFailureCode::UnknownTargetType);
             }
             RecordMergeResumed(lock);
             return MergeResult(UpdateState::Merging);
         }
 
-        auto intended_phase = DecideMergePhase(snapshot_status);
-        if (intended_phase == MergePhase::SECOND_PHASE &&
+        if (merge_status == "snapshot-merge") {
+            if (snapshot_status.state() == SnapshotState::MERGE_COMPLETED) {
+                LOG(ERROR) << "Snapshot " << name
+                           << " is merging after being marked merge-complete.";
+                return MergeResult(UpdateState::MergeFailed,
+                                   MergeFailureCode::UnmergedSectorsAfterCompletion);
+            }
+            return MergeResult(UpdateState::Merging);
+        }
+
+        if (merge_status != "snapshot-merge-complete") {
+            LOG(ERROR) << "Snapshot " << name << " has incorrect status: " << merge_status;
+            return MergeResult(UpdateState::MergeFailed, MergeFailureCode::ExpectedMergeTarget);
+        }
+    } else {
+        // dm-snapshot in the kernel
+        std::string target_type;
+        DmTargetSnapshot::Status status;
+        if (!QuerySnapshotStatus(name, &target_type, &status)) {
+            return MergeResult(UpdateState::MergeFailed, MergeFailureCode::QuerySnapshotStatus);
+        }
+        if (target_type == "snapshot" &&
+            DecideMergePhase(snapshot_status) == MergePhase::SECOND_PHASE &&
             update_status.merge_phase() == MergePhase::FIRST_PHASE) {
             // The snapshot is not being merged because it's in the wrong phase.
             return MergeResult(UpdateState::None);
         }
-
-        // The inverse of the above condition should never be true. We
-        // should not enter the next phase without completing the first
-        // phase.
-        if (intended_phase != update_status.merge_phase()) {
-            LOG(ERROR) << "Snapshot " << name << " is out of phase";
-            return MergeResult(UpdateState::MergeFailed, MergeFailureCode::IncorrectMergePhase);
+        if (target_type != "snapshot-merge") {
+            // We can get here if we failed to rewrite the target type in
+            // InitiateMerge(). If we failed to create the target in first-stage
+            // init, boot would not succeed.
+            LOG(ERROR) << "Snapshot " << name << " has incorrect target type: " << target_type;
+            return MergeResult(UpdateState::MergeFailed, MergeFailureCode::ExpectedMergeTarget);
         }
 
-        if (GetDebugFlag("block_merge_switchover")) {
-            LOG(INFO) << "Delayed merge switchover blocked for testing.";
+        // These two values are equal when merging is complete.
+        if (status.sectors_allocated != status.metadata_sectors) {
+            if (snapshot_status.state() == SnapshotState::MERGE_COMPLETED) {
+                LOG(ERROR) << "Snapshot " << name
+                           << " is merging after being marked merge-complete.";
+                return MergeResult(UpdateState::MergeFailed,
+                                   MergeFailureCode::UnmergedSectorsAfterCompletion);
+            }
             return MergeResult(UpdateState::Merging);
         }
-
-        // Resume the merge at this point. see b/374225913. We were probably
-        // interrupted during a phase change.
-        LOG(INFO) << "SwitchSnapshotToMerge: " << name << " after resuming merge";
-
-        auto code = SwitchSnapshotToMerge(lock, name);
-        if (code != MergeFailureCode::Ok) {
-            LOG(ERROR) << "Failed to switch snapshot: " << name << " to merge during second phase";
-            return MergeResult(UpdateState::MergeFailed, MergeFailureCode::UnknownTargetType);
-        }
-        RecordMergeResumed(lock);
-        return MergeResult(UpdateState::Merging);
-    }
-
-    if (merge_status == "snapshot-merge") {
-        if (snapshot_status.state() == SnapshotState::MERGE_COMPLETED) {
-            LOG(ERROR) << "Snapshot " << name << " is merging after being marked merge-complete.";
-            return MergeResult(UpdateState::MergeFailed,
-                               MergeFailureCode::UnmergedSectorsAfterCompletion);
-        }
-        return MergeResult(UpdateState::Merging);
-    }
-
-    if (merge_status != "snapshot-merge-complete") {
-        LOG(ERROR) << "Snapshot " << name << " has incorrect status: " << merge_status;
-        return MergeResult(UpdateState::MergeFailed, MergeFailureCode::ExpectedMergeTarget);
     }
 
     // Merging is done. First, update the status file to indicate the merge
@@ -1890,11 +2124,35 @@ void SnapshotManager::RecordMergeEndTime(LockedFile* lock,
 
 bool SnapshotManager::OnSnapshotMergeComplete(LockedFile* lock, const std::string& name,
                                               const SnapshotStatus& status) {
-    // Just collapse the device - no need to query again as we just did
-    // prior to calling this function
-    if (!CollapseSnapshotDevice(name, status)) {
-        LOG(ERROR) << "Unable to collapse snapshot: " << name;
-        return false;
+    if (!UpdateUsesUserSnapshots(lock)) {
+        if (IsSnapshotDevice(name)) {
+            // We are extra-cautious here, to avoid deleting the wrong table.
+            std::string target_type;
+            DmTargetSnapshot::Status dm_status;
+            if (!QuerySnapshotStatus(name, &target_type, &dm_status)) {
+                return false;
+            }
+            if (target_type != "snapshot-merge") {
+                LOG(ERROR) << "msg3: Unexpected target type " << target_type
+                           << " for snapshot device: " << name;
+                return false;
+            }
+            if (dm_status.sectors_allocated != dm_status.metadata_sectors) {
+                LOG(ERROR) << "Merge is unexpectedly incomplete for device " << name;
+                return false;
+            }
+            if (!CollapseSnapshotDevice(lock, name, status)) {
+                LOG(ERROR) << "Unable to collapse snapshot: " << name;
+                return false;
+            }
+        }
+    } else {
+        // Just collapse the device - no need to query again as we just did
+        // prior to calling this function
+        if (!CollapseSnapshotDevice(lock, name, status)) {
+            LOG(ERROR) << "Unable to collapse snapshot: " << name;
+            return false;
+        }
     }
 
     // Note that collapsing is implicitly an Unmap, so we don't need to
@@ -1907,8 +2165,28 @@ bool SnapshotManager::OnSnapshotMergeComplete(LockedFile* lock, const std::strin
     return true;
 }
 
-bool SnapshotManager::CollapseSnapshotDevice(const std::string& name,
+bool SnapshotManager::CollapseSnapshotDevice(LockedFile* lock, const std::string& name,
                                              const SnapshotStatus& status) {
+    if (!UpdateUsesUserSnapshots(lock)) {
+        // Verify we have a snapshot-merge device.
+        DeviceMapper::TargetInfo target;
+        if (!GetSingleTarget(name, TableQuery::Table, &target)) {
+            return false;
+        }
+        if (DeviceMapper::GetTargetType(target.spec) != "snapshot-merge") {
+            // This should be impossible, it was checked earlier.
+            LOG(ERROR) << "Snapshot device has invalid target type: " << name;
+            return false;
+        }
+
+        std::string base_device, cow_device;
+        if (!DmTargetSnapshot::GetDevicesFromParams(target.data, &base_device, &cow_device)) {
+            LOG(ERROR) << "Could not parse snapshot device " << name
+                       << " parameters: " << target.data;
+            return false;
+        }
+    }
+
     uint64_t snapshot_sectors = status.snapshot_size() / kSectorSize;
     if (snapshot_sectors * kSectorSize != status.snapshot_size()) {
         LOG(ERROR) << "Snapshot " << name
@@ -1937,7 +2215,7 @@ bool SnapshotManager::CollapseSnapshotDevice(const std::string& name,
     // We can't delete base device immediately as daemon holds a reference.
     // Make sure we wait for all the worker threads to terminate and release
     // the reference
-    if (EnsureSnapuserdConnected()) {
+    if (UpdateUsesUserSnapshots(lock) && EnsureSnapuserdConnected()) {
         if (!snapuserd_client_->WaitForDeviceDelete(name)) {
             LOG(ERROR) << "Failed to wait for " << name << " control device to delete";
         }
@@ -2423,8 +2701,34 @@ UpdateState SnapshotManager::GetUpdateState(double* progress) {
         return state;
     }
 
-    if (EnsureSnapuserdConnected()) {
-        *progress = snapuserd_client_->GetMergePercent();
+    if (!UpdateUsesUserSnapshots(lock.get())) {
+        // Sum all the snapshot states as if the system consists of a single huge
+        // snapshots device, then compute the merge completion percentage of that
+        // device.
+        std::vector<std::string> snapshots;
+        if (!ListSnapshots(lock.get(), &snapshots)) {
+            LOG(ERROR) << "Could not list snapshots";
+            return state;
+        }
+
+        DmTargetSnapshot::Status fake_snapshots_status = {};
+        for (const auto& snapshot : snapshots) {
+            DmTargetSnapshot::Status current_status;
+
+            if (!IsSnapshotDevice(snapshot)) continue;
+            if (!QuerySnapshotStatus(snapshot, nullptr, &current_status)) continue;
+
+            fake_snapshots_status.sectors_allocated += current_status.sectors_allocated;
+            fake_snapshots_status.total_sectors += current_status.total_sectors;
+            fake_snapshots_status.metadata_sectors += current_status.metadata_sectors;
+        }
+
+        *progress = DmTargetSnapshot::MergePercent(fake_snapshots_status,
+                                                   update_status.sectors_allocated());
+    } else {
+        if (EnsureSnapuserdConnected()) {
+            *progress = snapuserd_client_->GetMergePercent();
+        }
     }
 
     return state;
@@ -2496,6 +2800,15 @@ uint32_t SnapshotManager::GetVerificationBlockSize(LockedFile* lock) {
 uint32_t SnapshotManager::GetNumVerificationThreads(LockedFile* lock) {
     SnapshotUpdateStatus update_status = ReadSnapshotUpdateStatus(lock);
     return update_status.num_verification_threads();
+}
+
+bool SnapshotManager::UpdateUsesUserSnapshots(LockedFile* lock) {
+    if (!is_snapshot_userspace_.has_value()) {
+        SnapshotUpdateStatus update_status = ReadSnapshotUpdateStatus(lock);
+        is_snapshot_userspace_ = update_status.userspace_snapshots();
+    }
+
+    return is_snapshot_userspace_.value();
 }
 
 bool SnapshotManager::ListSnapshots(LockedFile* lock, std::vector<std::string>* snapshots,
@@ -2878,6 +3191,35 @@ bool SnapshotManager::MapPartitionWithSnapshot(LockedFile* lock,
         created_devices.EmplaceBack<AutoUnmapDevice>(&dm_, name);
 
         cow_device = new_cow_device;
+    }
+
+    // For userspace snapshots, dm-user block device itself will act as a
+    // snapshot device. There is one subtle difference - MapSnapshot will create
+    // either snapshot target or snapshot-merge target based on the underlying
+    // state of the snapshot device. If snapshot-merge target is created, merge
+    // will immediately start in the kernel.
+    //
+    // This is no longer true with respect to userspace snapshots. When dm-user
+    // block device is created, we just have the snapshots ready but daemon in
+    // the user-space will not start the merge. We have to explicitly inform the
+    // daemon to resume the merge. Check ProcessUpdateState() call stack.
+    if (!UpdateUsesUserSnapshots(lock)) {
+        remaining_time = GetRemainingTime(params.timeout_ms, begin);
+        if (remaining_time.count() < 0) return false;
+
+        std::string path;
+        if (!MapSnapshot(lock, params.GetPartitionName(), base_device, cow_device, remaining_time,
+                         &path)) {
+            LOG(ERROR) << "Could not map snapshot for partition: " << params.GetPartitionName();
+            return false;
+        }
+        // No need to add params.GetPartitionName() to created_devices since it is immediately
+        // released.
+
+        if (paths) {
+            paths->snapshot_device = path;
+        }
+        LOG(INFO) << "Mapped " << params.GetPartitionName() << " as snapshot device at " << path;
     }
 
     created_devices.Release();
@@ -3558,8 +3900,13 @@ Return SnapshotManager::CreateUpdateSnapshots(const DeltaArchiveManifest& manife
 
     const bool using_snapuserd = userspace_snapshots || legacy_compression;
     if (!using_snapuserd) {
-        LOG(ERROR) << "Using legacy Virtual A/B (dm-snapshot)";
-        return Return::Error();
+        // Recovery keeps the Android 17 behavior: update_engine falls back to
+        // writing the target partitions directly.
+        if (device_->IsRecovery()) {
+            LOG(ERROR) << "Legacy Virtual A/B (dm-snapshot) is not used in recovery";
+            return Return::Error();
+        }
+        LOG(INFO) << "Using legacy Virtual A/B (dm-snapshot)";
     }
     auto disable_ublk_through_manifest = false;
     // Disabling UBLK based snapshots can be requested explicitly through manifest.
@@ -3693,6 +4040,8 @@ Return SnapshotManager::CreateUpdateSnapshots(const DeltaArchiveManifest& manife
     } else {
         LOG(INFO) << "Virtual A/B using dm-snapshot";
     }
+
+    is_snapshot_userspace_.emplace(userspace_snapshots);
 
     if (!device()->IsTestDevice() && using_snapuserd) {
         // Terminate stale daemon if any
@@ -3971,7 +4320,11 @@ bool SnapshotManager::MapUpdateSnapshot(const CreateLogicalPartitionParams& para
         return false;
     }
 
-    *snapshot_path = paths.target_device;
+    if (!paths.snapshot_device.empty()) {
+        *snapshot_path = paths.snapshot_device;
+    } else {
+        *snapshot_path = paths.target_device;
+    }
     DCHECK(!snapshot_path->empty());
     return true;
 }
